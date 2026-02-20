@@ -4,11 +4,16 @@ import requests
 import json
 import numpy as np
 from datetime import datetime
+from reportlab.lib.pagesizes import letter
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.lib import colors
 
 # Constants
 OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "llama3"
-CATEGORIES = ["Travel", "Meals", "Software", "Utilities", "Office Supplies", "Marketing", "Subscriptions", "Other"]
+DEFAULT_CATEGORIES = ["Travel", "Meals", "Software", "Utilities", "Office Supplies", "Marketing", "Subscriptions", "Other"]
 
 def load_csv(uploaded_file):
     """Load and validate CSV file"""
@@ -51,12 +56,13 @@ def load_csv(uploaded_file):
         st.error(f"Error loading CSV: {str(e)}")
         return None
 
-def classify_expense(description, amount):
+def classify_expense(description, amount, categories):
     """Classify expense using Ollama LLM"""
+    categories_str = ", ".join(categories)
     prompt = f"""You are an expense classifier.
 
 Allowed categories:
-Travel, Meals, Software, Utilities, Office Supplies, Marketing, Subscriptions, Other
+{categories_str}
 
 Return ONLY valid JSON:
 
@@ -96,7 +102,7 @@ Amount: {amount}"""
                 confidence = float(parsed.get('confidence', 0.0))
                 
                 # Validate category
-                if category not in CATEGORIES:
+                if category not in categories:
                     category = "Other"
                     confidence = 0.0
                     
@@ -167,9 +173,91 @@ def generate_summary(df):
     
     return summary
 
+def export_pdf(df, summary, anomalies):
+    """Export expense report to PDF"""
+    filename = "expense_report.pdf"
+    doc = SimpleDocTemplate(filename, pagesize=letter)
+    styles = getSampleStyleSheet()
+    story = []
+    
+    # Title
+    title = Paragraph("Expense Report", styles['Title'])
+    story.append(title)
+    story.append(Spacer(1, 12))
+    
+    # Total spend
+    total_text = Paragraph(f"Total Spend: ${summary['total_spend']:.2f}", styles['Heading2'])
+    story.append(total_text)
+    story.append(Spacer(1, 12))
+    
+    # Category table
+    story.append(Paragraph("Spending by Category", styles['Heading2']))
+    category_data = [['Category', 'Amount', 'Percentage']]
+    for category, amount in summary['category_spend'].items():
+        percentage = summary['category_percentage'].get(category, 0)
+        category_data.append([category, f"${amount:.2f}", f"{percentage:.1f}%"])
+    
+    category_table = Table(category_data)
+    category_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 14),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+        ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+        ('GRID', (0, 0), (-1, -1), 1, colors.black)
+    ]))
+    story.append(category_table)
+    story.append(Spacer(1, 12))
+    
+    # Anomalies table
+    if not anomalies.empty:
+        story.append(Paragraph("Anomalies Detected", styles['Heading2']))
+        anomaly_data = [['Date', 'Description', 'Amount', 'Reason']]
+        for _, row in anomalies.iterrows():
+            anomaly_data.append([
+                str(row['date']),
+                row['description'][:30] + "..." if len(row['description']) > 30 else row['description'],
+                f"${row['amount']:.2f}",
+                row['anomaly_reason']
+            ])
+        
+        anomaly_table = Table(anomaly_data)
+        anomaly_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 14),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
+        ]))
+        story.append(anomaly_table)
+    
+    doc.build(story)
+    return filename
+
 def main():
     st.title("AI Expense Categorizer (Local LLM)")
     st.markdown("Upload a CSV file of expenses to automatically categorize transactions and detect anomalies using local Ollama LLM.")
+    
+    # Sidebar for categories
+    st.sidebar.header("Expense Categories")
+    default_categories_string = ", ".join(DEFAULT_CATEGORIES)
+    user_input = st.sidebar.text_area(
+        "Edit categories (comma separated)",
+        value=default_categories_string,
+        height=150
+    )
+    
+    # Parse categories
+    categories = [c.strip() for c in user_input.split(",") if c.strip()]
+    if "Other" not in categories:
+        categories.append("Other")
+    
+    st.sidebar.write(f"Current categories: {', '.join(categories)}")
     
     # File upload
     uploaded_file = st.file_uploader("Upload CSV file", type=['csv'])
@@ -187,23 +275,26 @@ def main():
                 with st.spinner("Processing expenses with AI..."):
                     # Classify expenses
                     df_processed = df_raw.copy()
-                    categories = []
+                    categories_list = []
                     confidences = []
                     
                     progress_bar = st.progress(0)
                     total_rows = len(df_processed)
                     
                     for idx, row in df_processed.iterrows():
-                        category, confidence = classify_expense(row['description'], row['amount'])
-                        categories.append(category)
+                        category, confidence = classify_expense(row['description'], row['amount'], categories)
+                        categories_list.append(category)
                         confidences.append(confidence)
                         
                         # Update progress
                         progress = (idx + 1) / total_rows
                         progress_bar.progress(progress)
                     
-                    df_processed['category'] = categories
+                    df_processed['category'] = categories_list
                     df_processed['confidence'] = confidences
+                    
+                    # Add month column for trend analysis
+                    df_processed["month"] = df_processed["date"].dt.to_period("M").astype(str)
                     
                     # Detect anomalies
                     df_with_anomalies = detect_anomalies(df_processed)
@@ -240,11 +331,20 @@ def main():
                     with col3:
                         st.metric("Anomalies", f"{summary['anomaly_count']} ({summary['anomaly_percentage']:.1f}%)")
                     
+                    # Monthly trend analysis
+                    st.subheader("Monthly Spending Trends")
+                    monthly_summary = df_with_anomalies.groupby(["month","category"])["amount"].sum().reset_index()
+                    st.dataframe(monthly_summary)
+                    
+                    # Pivot for bar chart
+                    monthly_pivot = monthly_summary.pivot(index="month", columns="category", values="amount").fillna(0)
+                    st.bar_chart(monthly_pivot)
+                    
                     # Category breakdown
                     st.subheader("Spending by Category")
                     
                     category_data = []
-                    for category in CATEGORIES:
+                    for category in categories:
                         amount = summary['category_spend'].get(category, 0)
                         percentage = summary['category_percentage'].get(category, 0)
                         category_data.append({
@@ -274,6 +374,19 @@ def main():
                         file_name=f"processed_expenses_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
                         mime="text/csv"
                     )
+                    
+                    # PDF Export
+                    st.subheader("PDF Report")
+                    anomalies_df = df_with_anomalies[df_with_anomalies['anomaly'] == True]
+                    pdf_file = export_pdf(df_with_anomalies, summary, anomalies_df)
+                    
+                    with open(pdf_file, "rb") as f:
+                        st.download_button(
+                            "Download PDF Report",
+                            f,
+                            file_name="expense_report.pdf",
+                            mime="application/pdf"
+                        )
     
     # Instructions
     with st.expander("CSV Format Requirements"):
@@ -293,16 +406,9 @@ def main():
         """)
     
     with st.expander("Categories"):
-        st.markdown("""
+        st.markdown(f"""
         The AI will classify expenses into these categories:
-        - Travel
-        - Meals
-        - Software
-        - Utilities
-        - Office Supplies
-        - Marketing
-        - Subscriptions
-        - Other
+        {', '.join([f'- {cat}' for cat in categories])}
         """)
 
 if __name__ == "__main__":
